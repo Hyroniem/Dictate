@@ -29,21 +29,27 @@ already on the device, buys nothing.
 
 ## What it does
 
-| situation | upstream v6.1.2–v6.3.0 | this fork |
+| situation | upstream v6.5.x | this fork |
 |---|---|---|
-| airplane mode | ~9 s | immediate |
-| provider unreachable | ~41 s | ~3 s |
-| provider silent, 1st dictation | up to ~8 min | unchanged |
-| provider silent, 2nd dictation | up to ~8 min | immediate |
+| no working internet | 1.6 s (1) | cloud call skipped |
+| provider unreachable | 4.8 s (1) | about 3 s (2) |
+| provider accepts the upload, then is silent | full request timeout, 2 minutes by default | on-device engine starts after 2 s + 0.2 s per second of audio |
+| next dictation within 90 s of a hand-off | tries the provider again | goes straight on-device |
 
-Three mechanisms, in order of how early they fire:
+(1) Measured by the maintainer on an emulator, [discussion #330](https://github.com/DevEmperor/DictateKeyboard/discussions/330).
+(2) Estimate from the connect timeout, not measured.
+
+Four mechanisms:
 
 1. **Pre-flight.** If `ConnectivityManager` reports no validated network, the call is skipped entirely
    and the existing fallback path handles it.
-2. **Short reaching-out budget.** `NetworkBudget.FAST_FAIL` — no retries, 3 s connect timeout —
-   instead of the default, but only when the fallback is armed.
-3. **Circuit breaker.** After a hand-off, that provider is skipped for 90 s, so the next dictation
-   does not repeat the discovery.
+2. **Short reaching-out budget.** `NetworkBudget.FAST_FAIL` (no retries, 3 s connect timeout) instead
+   of the default, but only when the fallback is armed. Upstream's own budget is 4 s since v6.5.0.
+3. **Race against a silent provider.** When the cloud call is still silent after 2 s plus 0.2 s per
+   second of audio, the on-device engine starts alongside it. The first to finish wins and the other is
+   cancelled (`HedgedTranscription.kt`). This is the main reason the fork still exists.
+4. **Circuit breaker.** After a hand-off, including a race the on-device engine won, that provider is
+   skipped for 90 s.
 
 ### What it deliberately does not do
 
@@ -52,9 +58,9 @@ budget still applies. A provider that accepted the upload and is working on a lo
 one to walk away from — cutting that short would trade a good cloud transcript for a worse local one,
 which is the opposite of the point.
 
-That leaves one honest slow case: a server that completes the TCP handshake and then says nothing
-still costs the full request timeout on the first dictation, because from the outside that is
-indistinguishable from a model thinking hard. The circuit breaker covers the second.
+The race does not shorten it either: the cloud call keeps running beside the on-device engine. The
+trade-off is that a healthy but slow provider can lose, so the dictation gets the local transcript
+although the cloud one was still coming. It also costs some battery.
 
 ### Installing beside the store version
 
@@ -240,7 +246,7 @@ do it, because the rebased commits touch `.github/workflows/`, which that token 
 Filed against DevEmperor/DictateKeyboard:
 
 - **[discussion #330](https://github.com/DevEmperor/DictateKeyboard/discussions/330)** — the proposal
-  to take this behaviour upstream. If accepted, most of this fork disappears.
+  to take this behaviour upstream. Partly accepted in v6.5.0 and closed.
 - **[issue #331](https://github.com/DevEmperor/DictateKeyboard/issues/331)** — `:app:testDebugUnitTest`
   ran out of heap on a clean checkout, in `ImeWindowControllerEditorMoveTest`. **Fixed upstream** in
   `1232346a` (`maxHeapSize = "2g"`); the local workaround was dropped on the rebase that pulled it in.
@@ -257,13 +263,16 @@ Filed against DevEmperor/DictateKeyboard:
 - [x] Watch #331. Fixed upstream (`1232346a`) and merged in on the 2026-09-07 rebase.
 - [x] Watch #332. Fixed upstream (`d905f9b2`) and merged in on the 2026-09-07 rebase; the workflow
       skip was removed in `cef2c779`.
-- [ ] Watch #330. If the maintainer takes the change, drop `e7f83a12`/`f36b5899` and go back to
-      running upstream directly.
+- [x] Watch #330. Closed on 2026-12-27: the maintainer shipped the short connect budget in v6.5.0 (from
+      #455) and left out the pre-flight check. The fork stays for the race, the breaker and the pre-flight.
+- [ ] Propose the race against a silent provider upstream.
+- [ ] Upstream #524 (after v6.5.1, unreleased on 2026-12-28) reworks when the fallback takes over. Expect
+      conflicts in `DictateController.kt` on the next sync.
 - [ ] Push the archived pre-rewrite fork history if it is worth keeping:
       `git push origin archive/legacy-fork`. The old fork sat on the now-frozen `legacy-java` branch
       and shares no history with the current codebase, so it can never be merged forward.
 - [x] Point `upstream` at the current name — the repository was renamed to `DictateKeyboard`
       (`upstream-sync.yml` uses the new URL).
-- [ ] Add the `SYNC_TOKEN` secret, or the automatic upstream sync fails on its first step.
+- [x] Add the `SYNC_TOKEN` secret, or the automatic upstream sync fails on its first step.
 - [ ] Before installing a fork build over the store version: take an in-app backup (Settings →
       Backup). Different signing key means a clean install.
