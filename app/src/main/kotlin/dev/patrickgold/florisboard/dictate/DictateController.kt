@@ -2621,7 +2621,7 @@ object DictateController {
                         val onRetry = { attempt: Int -> setTranscribing(attempt, via = via) }
                         // Fork: a provider that stays silent is raced by the on-device engine.
                         raceOnDevice(
-                            appContext, fallbackId,
+                            appContext, account, fallbackId,
                             audioSeconds = recordedSeconds.takeIf { it > 0L }?.toDouble()
                                 ?: wavSeconds(localFallbackFile ?: uploadFile),
                             localRequest = request.copy(
@@ -4027,7 +4027,7 @@ object DictateController {
                     )
                     // Fork: a provider that stays silent is raced by the on-device engine.
                     raceOnDevice(
-                        appContext, fallbackId,
+                        appContext, account, fallbackId,
                         audioSeconds = wavSeconds(wav),
                         localRequest = request.copy(audioFile = wav),
                         onUsed = { localModel, cloudError ->
@@ -6389,11 +6389,15 @@ object DictateController {
      * recording of [audioSeconds] explains (see [hedgedTranscription]). Just [cloud] unless the on-device
      * engine is the chosen fallback ([fallbackId]) and has a model.
      *
+     * A server that gave no answer is skipped for a while ([ServerCooldown]): it is reported as unreachable at
+     * once, and upstream's fallback does the rest. One that refuses did answer, and is asked again every time.
+     *
      * [localRequest] is what the on-device engine gets: the recording as it was, not the provider's copy.
      * [onStarted] and [onUsed] are given the local model; [onUsed] also the provider's error, if it had one.
      */
     private suspend fun raceOnDevice(
         context: Context,
+        account: ProviderAccount,
         fallbackId: String?,
         audioSeconds: Double?,
         localRequest: TranscriptionRequest,
@@ -6401,14 +6405,28 @@ object DictateController {
         onUsed: (localModel: String, cloudError: DictateApiException?) -> Unit,
         cloud: suspend () -> TranscriptionResult,
     ): TranscriptionResult {
-        val hedgeAfter = hedgeAfterMillis(audioSeconds)
-        if (hedgeAfter == null || fallbackId != ProviderRegistry.LOCAL.id) return cloud()
+        if (fallbackId != ProviderRegistry.LOCAL.id) return cloud()
         // Long silence is asked about as the timeout it would become, which the on-device engine takes over.
         val silence = DictateApiException(DictateApiException.Kind.TIMEOUT, "Provider is silent")
         val local = localFallbackProvider(context, silence) ?: return cloud()
+        val server = "${account.providerId}|${baseUrlOverrideFor(account)}"
+        if (serverCooldown.isActive(server)) {
+            throw DictateApiException(DictateApiException.Kind.NETWORK, "Provider gave no answer moments ago")
+        }
+        val watchedCloud = suspend {
+            try {
+                cloud()
+            } catch (e: DictateApiException) {
+                if (!e.isRefusal && TranscriptionFallback.takesOver(ProviderRegistry.LOCAL.id, e)) {
+                    serverCooldown.noteNoAnswer(server)
+                }
+                throw e
+            }
+        }
+        val hedgeAfter = hedgeAfterMillis(audioSeconds) ?: return watchedCloud()
         return hedgedTranscription(
             hedgeAfterMillis = hedgeAfter,
-            primary = cloud,
+            primary = watchedCloud,
             backup = {
                 LocalTranscriptionProvider.setIdleUnloadMillis(prefs.dictate.localModelUnloadMinutes.get() * 60_000L)
                 local.provider.transcribe(localRequest)
@@ -6420,10 +6438,14 @@ object DictateController {
             },
             onBackupUsed = { cloudError ->
                 Log.i(LATENCY_LOG_TAG, "phase=fallback race to=local kind=${cloudError?.kind} http=${cloudError?.httpStatus}")
+                if (cloudError == null) serverCooldown.noteNoAnswer(server)
                 onUsed(local.model, cloudError)
             },
         )
     }
+
+    /** Fork: the server [raceOnDevice] skips for now. */
+    private val serverCooldown = ServerCooldown(SystemClock::elapsedRealtime)
 
     /** The engine [localFallbackProvider] hands a failed request to, and the model it runs (#457). */
     private class LocalFallback(val provider: LocalTranscriptionProvider, val model: String)

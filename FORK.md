@@ -21,7 +21,12 @@ request timeout: 120 s by default, 30 s at the lowest setting (which then also l
 | server accepts the upload, then is silent | full request timeout | on-device engine starts after 2 s + 0.2 s per second of audio |
 
 The first to finish wins and the other is cancelled; if one fails, the other is awaited. The request itself
-is never cut short. The trade-off: a healthy but slow server can lose to the on-device model, and the race
+is never cut short.
+
+A server that gave no answer (silent, unreachable, or no internet) is then skipped for 90 s
+(`ServerCooldown`), so the next dictations go on-device at once. One that refuses is asked again every time.
+
+The trade-off: a healthy but slow server can lose to the on-device model, and the race
 costs some battery.
 
 It only happens when **both** are true: the on-device engine is the chosen transcription fallback
@@ -33,9 +38,7 @@ its pass makes that crash likelier.
 
 ### Dropped at v6.6.0
 
-The pre-flight network check, the 3 s connect budget (`NetworkBudget`) and the 90 s circuit breaker.
-Upstream covers the first two well enough. Without the breaker every dictation asks the server first, so
-while it stays busy each one waits the 2 s + 0.2 s/s again.
+The pre-flight network check and the 3 s connect budget (`NetworkBudget`). Upstream covers both well enough.
 
 ### Installing beside the store version
 
@@ -80,7 +83,7 @@ This is what determines rebase cost; new files cannot conflict.
 | `.../dictate/provider/LocalTranscriptionProvider.kt`, `LocalRealtimeSession.kt` | caches delegate to `SharedModelCache` |
 | `app/build.gradle.kts`, `wear/build.gradle.kts`, `wear/.../strings.xml` | fork id and name |
 
-New: `HedgedTranscription.kt`, `SharedModelCache.kt`, their tests, `app/src/release/res/values/strings.xml`
+New: `HedgedTranscription.kt`, `ServerCooldown.kt`, `SharedModelCache.kt`, their tests, `app/src/release/res/values/strings.xml`
 and the workflows. `git log --oneline $(git merge-base main <tag>)..main` lists the fork's commits.
 
 ---
