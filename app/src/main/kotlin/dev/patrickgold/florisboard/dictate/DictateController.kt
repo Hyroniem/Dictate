@@ -94,6 +94,7 @@ import dev.patrickgold.florisboard.dictate.provider.RewordingBlocker
 import dev.patrickgold.florisboard.dictate.provider.TranscriptionApi
 import dev.patrickgold.florisboard.dictate.provider.TranscriptionFallback
 import dev.patrickgold.florisboard.dictate.provider.TranscriptionRequest
+import dev.patrickgold.florisboard.dictate.provider.TranscriptionResult
 import dev.patrickgold.florisboard.dictate.overlay.AccessibilitySink
 import dev.patrickgold.florisboard.dictate.overlay.DictateAccessibilityService
 import dev.patrickgold.florisboard.dictate.overlay.floatingButtonTapBuzzes
@@ -2618,18 +2619,36 @@ object DictateController {
                             fallbackWaiting = fallbackId != null,
                         )
                         val onRetry = { attempt: Int -> setTranscribing(attempt, via = via) }
-                        try {
-                            client.transcribe(request, onRetry = onRetry)
-                        } catch (e: DictateApiException) {
-                            // A provider that will not take the m4a gets the WAV instead (#281). Three of the
-                            // supported providers were added after recording became WAV and have never been
-                            // sent anything else, so this costs one wasted request rather than a broken
-                            // provider — and only ever runs for one that actually rejected the format.
-                            val wav = packedFrom?.takeIf { e.kind == DictateApiException.Kind.FORMAT_NOT_SUPPORTED }
-                                ?: throw e
-                            client.transcribe(request.copy(audioFile = wav), onRetry = onRetry)
+                        // Fork: a provider that stays silent is raced by the on-device engine.
+                        raceOnDevice(
+                            appContext, fallbackId,
+                            audioSeconds = recordedSeconds.takeIf { it > 0L }?.toDouble()
+                                ?: wavSeconds(localFallbackFile ?: uploadFile),
+                            localRequest = request.copy(
+                                audioFile = localFallbackFile ?: uploadFile, language = pinnedLanguage,
+                            ),
+                            onStarted = { localModel -> setTranscribing(localModel = localModel) },
+                            onUsed = { localModel, cloudError ->
+                                ranOnDevice = true
+                                fallbackModel = localModel
+                                steppedInFor = cloudError?.let { RefusedProvider(account, it) }
+                            },
+                        ) {
+                            try {
+                                client.transcribe(request, onRetry = onRetry)
+                            } catch (e: DictateApiException) {
+                                // A provider that will not take the m4a gets the WAV instead (#281). Three of the
+                                // supported providers were added after recording became WAV and have never been
+                                // sent anything else, so this costs one wasted request rather than a broken
+                                // provider — and only ever runs for one that actually rejected the format.
+                                val wav = packedFrom?.takeIf { e.kind == DictateApiException.Kind.FORMAT_NOT_SUPPORTED }
+                                    ?: throw e
+                                client.transcribe(request.copy(audioFile = wav), onRetry = onRetry)
+                            }
                         }
                     } catch (e: DictateApiException) {
+                        // Fork: the on-device engine lost the race by failing. It is not asked again.
+                        if (ranOnDevice) throw e
                         // Another provider takes over from one that could not be reached (#455) or that refused
                         // (#524). It gets the recording as it was, not this provider's packed or sped-up copy,
                         // and runs through this same path from the top, so its own model, formats and limits
@@ -4006,15 +4025,28 @@ object DictateController {
                         timeoutSeconds = prefs.dictate.requestTimeout.get().toLong(),
                         fallbackWaiting = fallbackId != null,
                     )
-                    try {
-                        client.transcribe(request)
-                    } catch (e: DictateApiException) {
-                        // A provider that will not take the m4a gets the WAV instead (#281); everything else
-                        // falls through to the fallback, and so does a refusal of the WAV.
-                        if (packed == null || e.kind != DictateApiException.Kind.FORMAT_NOT_SUPPORTED) throw e
-                        client.transcribe(request.copy(audioFile = toUpload))
+                    // Fork: a provider that stays silent is raced by the on-device engine.
+                    raceOnDevice(
+                        appContext, fallbackId,
+                        audioSeconds = wavSeconds(wav),
+                        localRequest = request.copy(audioFile = wav),
+                        onUsed = { localModel, cloudError ->
+                            fallbackEngine = onDeviceHistoryEngine(localModel)
+                            cloudError?.let { segmentRefusedBy = RefusedProvider(account, it) }
+                        },
+                    ) {
+                        try {
+                            client.transcribe(request)
+                        } catch (e: DictateApiException) {
+                            // A provider that will not take the m4a gets the WAV instead (#281); everything else
+                            // falls through to the fallback, and so does a refusal of the WAV.
+                            if (packed == null || e.kind != DictateApiException.Kind.FORMAT_NOT_SUPPORTED) throw e
+                            client.transcribe(request.copy(audioFile = toUpload))
+                        }
                     }
                 } catch (e: DictateApiException) {
+                    // Fork: the on-device engine lost the race by failing. It is not asked again.
+                    if (fallbackEngine != null) throw e
                     // Another provider takes a segment the active one could not be reached for (#455) or
                     // refused (#524), from the segment as recorded, with its own model and formats.
                     if (fallbackId != null && fallbackId != ProviderRegistry.LOCAL.id &&
@@ -6350,6 +6382,47 @@ object DictateController {
             tighteningSymbols = context.transcriptTighteningSymbols(),
         )
         return LocalFallback(provider, localModel)
+    }
+
+    /**
+     * Fork: runs [cloud], and lets the on-device engine race it once it has been silent for longer than a
+     * recording of [audioSeconds] explains (see [hedgedTranscription]). Just [cloud] unless the on-device
+     * engine is the chosen fallback ([fallbackId]) and has a model.
+     *
+     * [localRequest] is what the on-device engine gets: the recording as it was, not the provider's copy.
+     * [onStarted] and [onUsed] are given the local model; [onUsed] also the provider's error, if it had one.
+     */
+    private suspend fun raceOnDevice(
+        context: Context,
+        fallbackId: String?,
+        audioSeconds: Double?,
+        localRequest: TranscriptionRequest,
+        onStarted: (localModel: String) -> Unit = {},
+        onUsed: (localModel: String, cloudError: DictateApiException?) -> Unit,
+        cloud: suspend () -> TranscriptionResult,
+    ): TranscriptionResult {
+        val hedgeAfter = hedgeAfterMillis(audioSeconds)
+        if (hedgeAfter == null || fallbackId != ProviderRegistry.LOCAL.id) return cloud()
+        // Long silence is asked about as the timeout it would become, which the on-device engine takes over.
+        val silence = DictateApiException(DictateApiException.Kind.TIMEOUT, "Provider is silent")
+        val local = localFallbackProvider(context, silence) ?: return cloud()
+        return hedgedTranscription(
+            hedgeAfterMillis = hedgeAfter,
+            primary = cloud,
+            backup = {
+                LocalTranscriptionProvider.setIdleUnloadMillis(prefs.dictate.localModelUnloadMinutes.get() * 60_000L)
+                local.provider.transcribe(localRequest)
+            },
+            canFallBack = { TranscriptionFallback.takesOver(ProviderRegistry.LOCAL.id, it) },
+            onBackupStarted = {
+                Log.i(LATENCY_LOG_TAG, "phase=race to=local afterMs=$hedgeAfter")
+                onStarted(local.model)
+            },
+            onBackupUsed = { cloudError ->
+                Log.i(LATENCY_LOG_TAG, "phase=fallback race to=local kind=${cloudError?.kind} http=${cloudError?.httpStatus}")
+                onUsed(local.model, cloudError)
+            },
+        )
     }
 
     /** The engine [localFallbackProvider] hands a failed request to, and the model it runs (#457). */
